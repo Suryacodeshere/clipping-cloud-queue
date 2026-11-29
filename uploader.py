@@ -382,7 +382,14 @@ def get_youtube_client():
         print("[OK] YouTube API client authenticated successfully!")
         return yt
     except Exception as e:
-        print(f"[WARN] Failed to initialize YouTube client: {e}")
+        err_msg = str(e)
+        print(f"[ERR] Failed to initialize YouTube client: {err_msg}")
+        if "invalid_grant" in err_msg.lower() or "expired" in err_msg.lower() or "revoked" in err_msg.lower():
+            print(
+                "::error title=YouTube OAuth Token Expired::"
+                "YOUTUBE_TOKEN expired or revoked (7-day Testing cap). Re-run auth_runner.py, "
+                "publish OAuth app to In Production, and update GitHub Secret YOUTUBE_TOKEN."
+            )
         return None
 
 
@@ -680,7 +687,43 @@ def upload_youtube_short(youtube, video_path, clip_data):
         except Exception as pe:
             print(f"[WARN] Could not add Short to playlist ({pl_id}): {pe}")
 
+    _seed_youtube_comment(youtube, video_id, clip_data, pillar)
     return {"video_id": video_id, "url": yt_url, "title": title}
+
+
+def _seed_youtube_comment(youtube, video_id, clip_data, pillar):
+    """Post an engagement starter question on newly uploaded Shorts."""
+    if not video_id:
+        return
+    seed = (clip_data.get("seed_comment") or "").strip()
+    if not seed:
+        cap = clip_data.get("tiktok_caption_final") or clip_data.get("instagram_caption_final") or ""
+        for line in cap.splitlines():
+            clean_l = line.strip()
+            if clean_l and ("?" in clean_l or "👇" in clean_l) and not any(x in clean_l for x in ("✈️", "📌", "Share this", "Save this", "#")):
+                seed = clean_l
+                break
+    if not seed:
+        defaults = {
+            "podcast": "Aap is baat se agree karte ho ya nahi? Apna opinion comment mein likho 👇",
+            "comedy": "1 se 10 tak rate karo is comedy clip ko! 👇",
+            "gameplay": "GTA 6 ka yeh moment kaisa laga? Comment mein batao 👇",
+        }
+        seed = defaults.get(pillar, "Thoughts? Drop your comment below 👇")
+
+    try:
+        youtube.commentThreads().insert(
+            part="snippet",
+            body={
+                "snippet": {
+                    "videoId": video_id,
+                    "topLevelComment": {"snippet": {"textOriginal": seed}},
+                }
+            },
+        ).execute()
+        print(f"   Posted creator seed comment: {seed[:60]}...")
+    except Exception as ce:
+        print(f"[WARN] Could not post seed comment on {video_id} (non-fatal): {ce}")
 
 
 def load_json_list(path):
@@ -819,10 +862,13 @@ def run_cloud_upload(
     # 1. INDEPENDENT YOUTUBE SHORTS PIPELINE
     # ---------------------------------------------------------
     yt_client = None
+    yt_failed_actively = False
     has_yt = bool(os.getenv("YOUTUBE_TOKEN", "").strip() or os.path.exists("queue/youtube_token.json"))
     if should_upload_yt and yt_next:
         yt_client = get_youtube_client()
-        if yt_client:
+        if not yt_client:
+            yt_failed_actively = True
+        else:
             live_yt_titles = fetch_existing_youtube_titles(yt_client)
             combined_yt_titles = yt_published_titles | live_yt_titles
             yt_next = find_next_clip(clips, yt_published_videos, combined_yt_titles, available_files)
@@ -831,7 +877,8 @@ def run_cloud_upload(
             else:
                 yt_idx, yt_clip, yt_vpath, _ = yt_next
                 if not ensure_file_materialized(yt_vpath):
-                    print(f"[WARN] Could not materialize YouTube video file: {yt_vpath}")
+                    print(f"[ERR] Could not materialize YouTube video file: {yt_vpath}")
+                    yt_failed_actively = True
                 else:
                     print(f"\n[CLOUD UPLOAD -> YOUTUBE] Clip {yt_idx}: {yt_vpath}")
                     try:
@@ -850,7 +897,8 @@ def run_cloud_upload(
                             yt_published_videos.add(yt_vname.lower())
                         yt_published_titles.add(normalize_title(yt_data["title"]))
                     except Exception as e:
-                        print(f"[WARN] YouTube upload failed: {e}")
+                        print(f"[ERR] YouTube upload failed: {e}")
+                        yt_failed_actively = True
 
     # ---------------------------------------------------------
     # 2. INDEPENDENT INSTAGRAM REELS PIPELINE
@@ -944,7 +992,7 @@ def run_cloud_upload(
         has_yt,
     )
 
-    if ig_failed_actively:
+    if yt_failed_actively or ig_failed_actively:
         return 1
     return 0
 
