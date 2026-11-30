@@ -564,7 +564,7 @@ def build_viral_instagram_caption(item):
 {" ".join(hashtags)}""".strip()
 
 
-def upload_youtube_short(youtube, video_path, clip_data):
+def upload_youtube_short(youtube, video_path, clip_data, thumbnail_path=None):
     from googleapiclient.http import MediaFileUpload
 
     raw_title = (
@@ -687,8 +687,31 @@ def upload_youtube_short(youtube, video_path, clip_data):
         except Exception as pe:
             print(f"[WARN] Could not add Short to playlist ({pl_id}): {pe}")
 
+    _set_youtube_thumbnail(youtube, video_id, thumbnail_path, MediaFileUpload)
     _seed_youtube_comment(youtube, video_id, clip_data, pillar)
     return {"video_id": video_id, "url": yt_url, "title": title}
+
+
+def _set_youtube_thumbnail(youtube, video_id, thumbnail_path, MediaFileUpload):
+    """Wait briefly for video processing then upload clickbait custom thumbnail."""
+    if not video_id or not thumbnail_path or not os.path.exists(thumbnail_path):
+        return
+    try:
+        for attempt in range(6):
+            proc = youtube.videos().list(part="processingDetails", id=video_id).execute()
+            items = proc.get("items") or []
+            status = ((items[0].get("processingDetails") or {}).get("processingStatus") if items else None)
+            if status in ("succeeded", "failed", "terminated"):
+                break
+            if attempt < 5:
+                time.sleep(5)
+        youtube.thumbnails().set(
+            videoId=video_id,
+            media_body=MediaFileUpload(thumbnail_path, mimetype="image/jpeg"),
+        ).execute()
+        print(f"   [OK] Custom clickbait thumbnail set on {video_id}: {thumbnail_path}")
+    except Exception as te:
+        print(f"[WARN] Could not set custom thumbnail on {video_id} (non-fatal): {te}")
 
 
 def _seed_youtube_comment(youtube, video_id, clip_data, pillar):
@@ -840,7 +863,7 @@ def run_cloud_upload(
     if plan_only:
         needed = []
         seen = set()
-        for nxt, needs_thumb in ((yt_next, False), (ig_next, True)):
+        for nxt, needs_thumb in ((yt_next, True), (ig_next, True)):
             if not nxt:
                 continue
             _, _, vp, tp = nxt
@@ -875,14 +898,16 @@ def run_cloud_upload(
             if not yt_next:
                 print("[YOUTUBE] All available clips on disk are already published on live YouTube channel.")
             else:
-                yt_idx, yt_clip, yt_vpath, _ = yt_next
+                yt_idx, yt_clip, yt_vpath, yt_tpath = yt_next
                 if not ensure_file_materialized(yt_vpath):
                     print(f"[ERR] Could not materialize YouTube video file: {yt_vpath}")
                     yt_failed_actively = True
                 else:
+                    if yt_tpath:
+                        ensure_file_materialized(yt_tpath)
                     print(f"\n[CLOUD UPLOAD -> YOUTUBE] Clip {yt_idx}: {yt_vpath}")
                     try:
-                        yt_data = upload_youtube_short(yt_client, yt_vpath, yt_clip)
+                        yt_data = upload_youtube_short(yt_client, yt_vpath, yt_clip, thumbnail_path=yt_tpath)
                         yt_results.append({
                             "clip_index": yt_idx,
                             "video": yt_vpath,
