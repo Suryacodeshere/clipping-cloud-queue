@@ -172,6 +172,17 @@ def compute_ig_auth_fingerprint():
     return hashlib.sha256(payload).hexdigest()[:12]
 
 
+def compute_yt_auth_fingerprint():
+    token_str = os.getenv("YOUTUBE_TOKEN", "").strip()
+    if not token_str and os.path.exists("queue/youtube_token.json"):
+        try:
+            with open("queue/youtube_token.json", "r", encoding="utf-8") as f:
+                token_str = f.read().strip()
+        except Exception:
+            pass
+    return hashlib.sha256(token_str.encode("utf-8", errors="ignore")).hexdigest()[:12]
+
+
 def is_auth_related_error(err_text):
     markers = (
         "login_required",
@@ -227,6 +238,21 @@ def _evaluate_platform_window(records, interval_hours, now_utc, now_ist, force, 
     return True, "Eligible"
 
 
+def _apply_auth_cooldown(results, should_upload, reason, expected_fp, now_utc, force):
+    """Pause retries for 6h after an auth failure until credentials/token secret changes."""
+    if not force and should_upload and results:
+        last_rec = results[-1]
+        if last_rec.get("status") == "failed" and last_rec.get("auth_error"):
+            last_fp = last_rec.get("auth_fingerprint", "")
+            last_fail_ts = parse_iso_timestamp(last_rec.get("timestamp", ""))
+            if last_fp == expected_fp and last_fail_ts:
+                elapsed_fail = (now_utc.timestamp() - last_fail_ts.timestamp()) / 3600.0
+                if elapsed_fail < IG_AUTH_COOLDOWN_HOURS:
+                    rem_cd = IG_AUTH_COOLDOWN_HOURS - elapsed_fail
+                    return False, f"Auth cooldown ({elapsed_fail:.2f}h / {IG_AUTH_COOLDOWN_HOURS:.1f}h, next in ~{rem_cd:.1f}h)"
+    return should_upload, reason
+
+
 def evaluate_schedules(
     clips,
     ig_results,
@@ -238,6 +264,7 @@ def evaluate_schedules(
     now_utc,
     auth_fp,
     respect_peak_window=True,
+    yt_auth_fp=None,
 ):
     quiet_active, now_ist = in_quiet_hours_ist(now_utc)
     if quiet_active and respect_quiet_hours and not force:
@@ -247,11 +274,16 @@ def evaluate_schedules(
         )
         return False, False, "[QUIET HOURS]"
 
+    yt_fp = compute_yt_auth_fingerprint() if yt_auth_fp is None else yt_auth_fp
+
     # YouTube eligibility check (pure local state, zero network calls)
     has_yt_token = bool(os.getenv("YOUTUBE_TOKEN", "").strip() or os.path.exists("queue/youtube_token.json"))
     if has_yt_token:
         should_upload_yt, yt_reason = _evaluate_platform_window(
             yt_results, yt_interval_hours, now_utc, now_ist, force, respect_peak_window
+        )
+        should_upload_yt, yt_reason = _apply_auth_cooldown(
+            yt_results, should_upload_yt, yt_reason, yt_fp, now_utc, force
         )
     else:
         should_upload_yt, yt_reason = False, "No YOUTUBE_TOKEN configured"
@@ -260,18 +292,9 @@ def evaluate_schedules(
     should_upload_ig, ig_reason = _evaluate_platform_window(
         ig_results, min_interval_hours, now_utc, now_ist, force, respect_peak_window
     )
-    if not force and ig_results:
-        if should_upload_ig:
-            last_rec = ig_results[-1]
-            if last_rec.get("status") == "failed" and last_rec.get("auth_error"):
-                last_fp = last_rec.get("auth_fingerprint", "")
-                last_fail_ts = parse_iso_timestamp(last_rec.get("timestamp", ""))
-                if last_fp == auth_fp and last_fail_ts:
-                    elapsed_fail = (now_utc.timestamp() - last_fail_ts.timestamp()) / 3600.0
-                    if elapsed_fail < IG_AUTH_COOLDOWN_HOURS:
-                        rem_cd = IG_AUTH_COOLDOWN_HOURS - elapsed_fail
-                        should_upload_ig = False
-                        ig_reason = f"Auth cooldown ({elapsed_fail:.2f}h / {IG_AUTH_COOLDOWN_HOURS:.1f}h, next in ~{rem_cd:.1f}h)"
+    should_upload_ig, ig_reason = _apply_auth_cooldown(
+        ig_results, should_upload_ig, ig_reason, auth_fp, now_utc, force
+    )
 
     print(f"[PLAN] IST={now_ist.strftime('%Y-%m-%d %H:%M')} | YouTube: {yt_reason} | Instagram: {ig_reason}")
     return should_upload_yt, should_upload_ig, ""
@@ -822,6 +845,7 @@ def run_cloud_upload(
 
     now_utc = datetime.now(timezone.utc)
     auth_fp = compute_ig_auth_fingerprint()
+    yt_auth_fp = compute_yt_auth_fingerprint()
     available_files = get_available_queue_files()
 
     ig_results = load_json_list(RESULTS_FILE)
@@ -837,11 +861,11 @@ def run_cloud_upload(
     yt_results = load_json_list(YT_RESULTS_FILE)
     yt_published_videos = {
         safe_basename(r.get("video", "")).lower()
-        for r in yt_results if r.get("video")
+        for r in yt_results if r.get("status", "published") == "published" and r.get("video")
     }
     yt_published_titles = {
         normalize_title(r.get("title", ""))
-        for r in yt_results if r.get("title")
+        for r in yt_results if r.get("status", "published") == "published" and r.get("title")
     }
 
     should_upload_yt, should_upload_ig, _ = evaluate_schedules(
@@ -855,6 +879,7 @@ def run_cloud_upload(
         now_utc,
         auth_fp,
         respect_peak_window=respect_peak_window,
+        yt_auth_fp=yt_auth_fp,
     )
 
     yt_next = find_next_clip(clips, yt_published_videos, yt_published_titles, available_files) if should_upload_yt else None
@@ -891,6 +916,17 @@ def run_cloud_upload(
         yt_client = get_youtube_client()
         if not yt_client:
             yt_failed_actively = True
+            yt_results.append({
+                "clip_index": yt_next[0],
+                "video": yt_next[2],
+                "title": "",
+                "status": "failed",
+                "auth_error": True,
+                "auth_fingerprint": yt_auth_fp,
+                "error": "Failed to initialize YouTube client (token expired or revoked)",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            })
+            save_json_list(YT_RESULTS_FILE, yt_results)
         else:
             live_yt_titles = fetch_existing_youtube_titles(yt_client)
             combined_yt_titles = yt_published_titles | live_yt_titles
@@ -912,6 +948,7 @@ def run_cloud_upload(
                             "clip_index": yt_idx,
                             "video": yt_vpath,
                             "title": yt_data["title"],
+                            "status": "published",
                             "video_id": yt_data["video_id"],
                             "url": yt_data["url"],
                             "timestamp": datetime.now(timezone.utc).isoformat(),
